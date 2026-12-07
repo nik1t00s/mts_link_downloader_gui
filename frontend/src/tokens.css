@@ -1,0 +1,97 @@
+:root {
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --mono: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  --canvas: #f7f8fa;
+  --sidebar: #f0f2f5;
+  --surface: #fff;
+  --surface-translucent: #ffffffd9;
+  --text: #20252d;
+  --muted: #727984;
+  --faint: #8b929c;
+  --border: #e3e6eb;
+  --border-strong: #d0d6df;
+  --hover: #f1f3f7;
+  --input: #fff;
+  --accent: #0878f6;
+  --accent-hover: #0069df;
+  --accent-soft: #e5efff;
+  --accent-soft-hover: #d5e5ff;
+  --focus: #79b3ff;
+  --segmented: #e8ebf0;
+  --green: #278454;
+  --red: #cd3c42;
+  --yellow: #b67d0c;
+  --card-shadow: #18283809;
+  --error-bg: #fff0f1;
+  --scrollbar: #b7bec9;
+  --log-bg: #f8f9fb;
+  --log-text: #424d60;
+  --python-bg: #e9f0ff;
+  --python-fg: #386cb9;
+  --node-bg: #e6f5ec;
+  --node-fg: #2e8155;
+  --ps-bg: #eeeafd;
+  --ps-fg: #7754c1;
+  --batch-bg: #f2eee7;
+  --batch-fg: #8b6c3c;
+  --exe-bg: #f9eaf0;
+  --exe-fg: #b45b7c;
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  --canvas: #181a1f;
+  --sidebar: #202228;
+  --surface: #25282f;
+  --surface-translucent: #202228ed;
+  --text: #eceef3;
+  --muted: #a0a6b2;
+  --faint: #7f8796;
+  --border: #333740;
+  --border-strong: #464d59;
+  --hover: #30343e;
+  --input: #1f2229;
+  --accent: #4b9cff;
+  --accent-hover: #2c8bff;
+  --accent-soft: #263a55;
+  --accent-soft-hover: #304c70;
+  --focus: #5c9fe7;
+  --segmented: #191c22;
+  --green: #70c594;
+  --red: #ff8389;
+  --yellow: #e5b85e;
+  --card-shadow: #0000001a;
+  --error-bg: #3b272e;
+  --scrollbar: #525a69;
+  --log-bg: #1b1e25;
+  --log-text: #b9c5d8;
+  --python-bg: #293b58;
+  --python-fg: #8cb8ff;
+  --node-bg: #273e32;
+  --node-fg: #8cd5aa;
+  --ps-bg: #382e4c;
+  --ps-fg: #c6a0ff;
+  --batch-bg: #3c352b;
+  --batch-fg: #d7ba8f;
+  --exe-bg: #442e3b;
+  --exe-fg: #eda2c2;
+  color-scheme: dark;
+}
+
+:root {
+  --violet: #7160c1;
+  --violet-bg: #eeebfc;
+  --red-border: #f1cdd1;
+  --warn-border: #e8dac0;
+  --warn-bg: #fff9ed;
+  --warn-text: #976c25;
+  --success-bg: #e6f4ed;
+}
+:root[data-theme="dark"] {
+  --violet: #bca6ff;
+  --violet-bg: #362c4d;
+  --red-border: #633b43;
+  --warn-border: #584a32;
+  --warn-bg: #332e24;
+  --warn-text: #d6b071;
+  --success-bg: #263e31;
+}

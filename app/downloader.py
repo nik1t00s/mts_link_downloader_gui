@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
 import shutil
 import subprocess
@@ -11,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse, unquote
 
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError as YtDlpDownloadError
@@ -48,10 +50,14 @@ USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 
 
 def validate_record_url(url: str) -> None:
-    if not url.strip():
+    if not isinstance(url,str) or not url.strip():
         raise DownloaderError("Ссылка пустая. Вставьте ссылку на запись MTS Link.")
 
-    parsed = urlparse(url.strip())
+    if len(url)>8192 or any(ord(ch)<32 for ch in url):raise DownloaderError("Некорректная ссылка.")
+    try:
+        parsed = urlparse(url.strip());port=parsed.port
+    except ValueError:raise DownloaderError("Некорректный адрес или порт.")
+    if parsed.username or parsed.password:raise DownloaderError("Ссылка не должна содержать логин и пароль.")
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise DownloaderError("Ссылка выглядит некорректно. Проверьте, что она начинается с http:// или https://.")
 
@@ -82,10 +88,12 @@ def ffmpeg_available() -> bool:
 
 
 def sanitize_filename(name: str) -> str:
-    cleaned = "".join("_" if ch in INVALID_FILENAME_CHARS or ch == "\0" else ch for ch in name)
+    cleaned = "".join("_" if ch in INVALID_FILENAME_CHARS or ord(ch)<32 else ch for ch in name)
     cleaned = re.sub(r"[\r\n\t]+", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     cleaned = cleaned.rstrip(". ")
+    cleaned=cleaned[:160].rstrip(". ")
+    if re.fullmatch(r"(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?",cleaned):cleaned="_"+cleaned
     return cleaned or fallback_title()
 
 
@@ -93,17 +101,22 @@ def fallback_title() -> str:
     return "mts_link_record_" + datetime.now().strftime("%Y%m%d_%H%M%S")
 
 
-def unique_stem(directory: Path, stem: str) -> str:
-    if not list(directory.glob(f"{stem}.*")):
-        return stem
+def unique_stem(directory,stem):
+    names={file.name for file in directory.iterdir()}
+    for index in range(10000):
+        candidate=stem if not index else f'{stem}_{index}'
+        if not any(name.startswith(candidate+'.') for name in names):return candidate
+    raise DownloaderError('Не удалось подобрать свободное имя файла.')
 
-    counter = 1
-    while True:
-        candidate = f"{stem}_{counter}"
-        if not list(directory.glob(f"{candidate}.*")):
-            return candidate
-        counter += 1
+def redact_url(url):
+    parsed=_parse_mts_record_url(url)
+    if parsed:return 'https://'+(urlparse(url).hostname or 'mts-link.ru')+'/record-new/'+parsed['session_id']+'/…'
+    parts=urlparse(url);return parts.scheme+'://'+(parts.hostname or '')+parts.path.split('/record/')[0]+('/record/…' if '/record/' in parts.path else '')
 
+def redact_text(message,url=''):
+    parsed=_parse_mts_record_url(url) or {}
+    if parsed.get('access_token'):message=message.replace(parsed['access_token'],'[токен]')
+    return re.sub(r'https?://[^\s]+','[ссылка]',message)[:2000]
 
 def _is_probably_auth_error(message: str) -> bool:
     lowered = message.lower()
@@ -185,11 +198,20 @@ def _parse_mts_record_url(url: str) -> dict[str, str] | None:
             result["access_token"] = query[key][0]
             break
 
+    for key in ['session_id','record_file_id']:
+        if key in result and not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',result[key]):raise DownloaderError('Некорректный идентификатор записи.')
+    if result.get('access_token') and not any(query.get(key) for key in ['recordAccessToken','accessToken']):result['access_token']=unquote(result['access_token'])
     return result
 
 
 def _api_json(endpoint: str, referer: str, params: dict[str, str] | None = None) -> dict:
-    url = f"{MTS_API_BASE}{endpoint}"
+    base=MTS_API_BASE
+    override=os.environ.get("MTS_LINK_TEST_API")
+    if override:
+        parsed_override=urlparse(override)
+        if parsed_override.scheme!="http" or parsed_override.hostname not in {"127.0.0.1","localhost"} or parsed_override.username:raise DownloaderError("Тестовый API разрешён только на loopback.")
+        base=override.rstrip("/")
+    url = f"{base}{endpoint}"
     if params:
         url = f"{url}?{urlencode(params)}"
 
@@ -206,7 +228,11 @@ def _api_json(endpoint: str, referer: str, params: dict[str, str] | None = None)
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             charset = response.headers.get_content_charset() or "utf-8"
-            return json.loads(response.read().decode(charset, errors="replace"))
+            content=response.read(8*1024*1024+1)
+            if len(content)>8*1024*1024:raise DownloaderError("Ответ API слишком большой.")
+            value=json.loads(content.decode(charset,errors="replace"))
+            if not isinstance(value,dict):raise DownloaderError("API вернул неожиданные данные записи.")
+            return value
     except urllib.error.HTTPError as exc:
         if exc.code in {401, 403}:
             raise DownloaderError("Нет доступа к записи. Возможно, нужна авторизация в MTS Link.") from exc
@@ -264,7 +290,7 @@ def _extract_media_sources(record: dict) -> list[MediaSource]:
                 url=candidate,
                 label=sanitize_filename(label),
                 kind=kind,
-                start_time=float(start_time) if isinstance(start_time, (int, float)) else None,
+                start_time=float(start_time) if type(start_time) in (int,float) and math.isfinite(start_time) else None,
             )
         )
 
@@ -310,12 +336,14 @@ def _download_with_ytdlp(
     progress_callback: ProgressCallback | None,
 ) -> Path:
     base_opts = {
+        "logger": type("QuietLogger",(),{"debug":lambda *args:None,"warning":lambda *args:None,"error":lambda *args:None})(),
+        "cachedir": False,
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 30,
-        "retries": 5,
-        "fragment_retries": 10,
+        "retries": 2,
+        "fragment_retries": 2,
         "http_headers": headers or {},
     }
 
@@ -328,15 +356,15 @@ def _download_with_ytdlp(
     if _has_streaming_format(info) and not ffmpeg_available():
         raise DownloaderError("Видео доступно как поток .m3u8, но ffmpeg не найден. Установите ffmpeg и добавьте его в PATH.")
 
-    safe_stem = unique_stem(directory, title)
+    safe_stem = unique_stem(directory, sanitize_filename(title))
     download_opts = {
         **base_opts,
-        "outtmpl": str(directory / f"{safe_stem}.%(ext)s"),
+        "outtmpl": str(directory / (safe_stem.replace("%","%%")+".%(ext)s")),
         "windowsfilenames": True,
         "restrictfilenames": False,
         "merge_output_format": "mp4",
         "progress_hooks": [_build_progress_hook(progress_callback)],
-        "format": "bv*+ba/best",
+        "format": "bv*+ba/best/bestaudio/bestvideo",
         "continuedl": True,
         "overwrites": False,
     }
@@ -346,8 +374,8 @@ def _download_with_ytdlp(
         final_path = Path(download_ydl.prepare_filename(downloaded_info))
 
     if not final_path.exists():
-        candidates = sorted(directory.glob(f"{safe_stem}.*"), key=lambda item: item.stat().st_mtime, reverse=True)
-        if candidates:
+        candidates = [file for file in directory.iterdir() if file.name.startswith(safe_stem+".") and file.suffix.lower() in {".mp4",".m4a",".mp3",".webm",".mkv",".ts",".ogg"}]
+        if len(candidates)==1:
             final_path = candidates[0]
         else:
             raise DownloaderError("Скачивание завершилось, но итоговый файл не найден.")
@@ -360,118 +388,67 @@ def _source_sort_key(source: MediaSource) -> tuple[float, str]:
     return start_time, source.label
 
 
-def _merge_video_and_audio(
-    video_path: Path,
-    audio_paths: list[Path],
-    output_path: Path,
-    video_start: float | None,
-    audio_starts: list[float | None],
-    progress_callback: ProgressCallback | None,
-) -> Path:
-    if not ffmpeg_available():
-        raise DownloaderError("Для сборки видео и звука в один файл нужен ffmpeg. Установите ffmpeg и добавьте его в PATH.")
+def _probe_media(path: Path) -> dict:
+    tool=shutil.which('ffprobe')
+    if not tool:raise DownloaderError('Для сборки дорожек нужен FFprobe из комплекта FFmpeg в PATH.')
+    result=subprocess.run([tool,'-v','error','-show_streams','-show_format','-of','json',str(path)],capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=30,creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
+    if result.returncode:raise DownloaderError('Не удалось прочитать загруженную дорожку.')
+    try:return json.loads(result.stdout)
+    except ValueError:raise DownloaderError('Некорректные сведения о дорожке.')
 
-    if not audio_paths:
-        raise DownloaderError("Аудиодорожки для сборки не найдены.")
+def _run_ffmpeg(command,output_path):
+    result=subprocess.run(command,capture_output=True,text=True,encoding='utf-8',errors='replace',creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
+    if result.returncode:raise DownloaderError('FFmpeg не смог собрать запись: '+(result.stderr or '')[-1500:])
+    if not output_path.is_file() or not output_path.stat().st_size:raise DownloaderError('FFmpeg не создал готовый файл.')
+    return output_path
 
-    command = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(video_path)]
-
-    for audio_path, audio_start in zip(audio_paths, audio_starts):
-        offset = video_start - audio_start if video_start is not None and audio_start is not None else 0.0
-        if offset > 0.05:
-            command.extend(["-ss", f"{offset:.3f}", "-i", str(audio_path)])
-        elif offset < -0.05:
-            command.extend(["-itsoffset", f"{abs(offset):.3f}", "-i", str(audio_path)])
-        else:
-            command.extend(["-i", str(audio_path)])
-
-    if len(audio_paths) == 1:
-        command.extend(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-shortest", str(output_path)])
-        log_message = "Быстро объединяю видео и аудио без перекодирования..."
+def _merge_video_and_audio(video_path,audio_paths,output_path,video_start,audio_starts,progress_callback):
+    if not ffmpeg_available():raise DownloaderError('Для сборки видео и звука нужен FFmpeg в PATH.')
+    if not audio_paths or len(audio_paths)!=len(audio_starts):raise DownloaderError('Некорректный список аудиодорожек.')
+    info=_probe_media(video_path)
+    try:duration=float(info['format']['duration'])
+    except (KeyError,ValueError,TypeError):raise DownloaderError('Не удалось определить длительность видео.')
+    if not math.isfinite(duration) or duration<=0:raise DownloaderError('Некорректная длительность видео.')
+    command=[shutil.which('ffmpeg'),'-n','-hide_banner','-loglevel','error','-i',str(video_path)]
+    offsets=[(start-video_start) if start is not None and video_start is not None else 0 for start in audio_starts]
+    if len(audio_paths)==1:
+        offset=offsets[0]
+        if offset<-.05:command+=['-ss',f'{abs(offset):.6f}']
+        elif offset>.05:command+=['-itsoffset',f'{offset:.6f}']
+        command+=['-i',str(audio_paths[0]),'-map','0:v:0','-map','1:a:0','-c','copy','-t',f'{duration:.6f}','-movflags','+faststart',str(output_path)]
+        message='Объединяем видео и звук без перекодирования.'
     else:
-        inputs = "".join(f"[{index}:a:0]" for index in range(1, len(audio_paths) + 1))
-        command.extend(
-            [
-                "-filter_complex",
-                f"{inputs}amix=inputs={len(audio_paths)}:duration=longest:normalize=0[aout]",
-                "-map",
-                "0:v:0",
-                "-map",
-                "[aout]",
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-shortest",
-                str(output_path),
-            ]
-        )
-        log_message = f"Смешиваю {len(audio_paths)} аудиодорожки и собираю один MP4..."
+        filters=[]
+        for index,(audio,offset) in enumerate(zip(audio_paths,offsets),1):
+            command+=['-i',str(audio)]
+            trim=max(0,-offset);delay=round(max(0,offset)*1000)
+            filters.append(f'[{index}:a:0]atrim=start={trim:.6f},asetpts=PTS-STARTPTS,adelay={delay}:all=1[a{index}]')
+        inputs=''.join(f'[a{index}]' for index in range(1,len(audio_paths)+1))
+        filters.append(f'{inputs}amix=inputs={len(audio_paths)}:duration=longest:normalize=1:dropout_transition=0,apad[aout]')
+        command+=['-filter_complex',';'.join(filters),'-map','0:v:0','-map','[aout]','-c:v','copy','-c:a','aac','-b:a','192k','-t',f'{duration:.6f}','-movflags','+faststart',str(output_path)]
+        message=f'Сводим {len(audio_paths)} аудиодорожки с учётом времени начала.'
+    if progress_callback:progress_callback({'status':'log','phase':'assembling','message':message})
+    return _run_ffmpeg(command,output_path)
 
-    if progress_callback:
-        progress_callback({"status": "log", "message": log_message})
-
-    result = subprocess.run(command, capture_output=True, text=True)
-    if result.returncode != 0:
-        details = (result.stderr or result.stdout or "").strip()
-        raise DownloaderError(f"ffmpeg не смог собрать итоговый файл: {details}")
-
-    if not output_path.exists():
-        raise DownloaderError("ffmpeg завершился, но итоговый файл не найден.")
-
-    return output_path
-
-
-def _concat_video_segments(
-    video_paths: list[Path],
-    output_path: Path,
-    progress_callback: ProgressCallback | None,
-) -> Path:
-    if len(video_paths) == 1:
-        return video_paths[0]
-
-    if not ffmpeg_available():
-        raise DownloaderError("Для склейки нескольких видеофрагментов нужен ffmpeg. Установите ffmpeg и добавьте его в PATH.")
-
-    list_path = output_path.with_suffix(".txt")
-    list_content = "\n".join(f"file '{path.resolve().as_posix()}'" for path in video_paths)
-    list_path.write_text(list_content, encoding="utf-8")
-
-    if progress_callback:
-        progress_callback({"status": "log", "message": f"Склеиваю {len(video_paths)} видеофрагмента в одну видеодорожку..."})
-
-    command = [
-        "ffmpeg",
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        str(list_path),
-        "-c",
-        "copy",
-        str(output_path),
-    ]
-    result = subprocess.run(command, capture_output=True, text=True)
-    try:
-        list_path.unlink(missing_ok=True)
-    except OSError:
-        pass
-
-    if result.returncode != 0:
-        details = (result.stderr or result.stdout or "").strip()
-        raise DownloaderError(f"ffmpeg не смог склеить видеофрагменты: {details}")
-
-    if not output_path.exists():
-        raise DownloaderError("ffmpeg завершил склейку, но итоговый видеофайл не найден.")
-
-    return output_path
+def _concat_video_segments(video_paths,output_path,progress_callback):
+    if len(video_paths)==1:return video_paths[0]
+    if not video_paths:raise DownloaderError('Видеофрагменты не найдены.')
+    if not ffmpeg_available():raise DownloaderError('Для склейки видео нужен FFmpeg в PATH.')
+    streams=[next((item for item in _probe_media(file)['streams'] if item['codec_type']=='video'),None) for file in video_paths]
+    if any(item is None for item in streams):raise DownloaderError('Один из видеофрагментов не содержит видео.')
+    keys=['codec_name','width','height','pix_fmt','time_base','avg_frame_rate']
+    compatible=all(all(item.get(key)==streams[0].get(key) for key in keys) for item in streams[1:])
+    listing=output_path.with_suffix('.concat.txt')
+    listing.write_text('\n'.join("file '"+file.resolve().as_posix().replace("'","'\\''")+"'" for file in video_paths),encoding='utf-8')
+    command=[shutil.which('ffmpeg'),'-n','-hide_banner','-loglevel','error','-f','concat','-safe','0','-i',str(listing)]
+    if compatible:command+=['-c','copy']
+    else:
+        width=streams[0]['width']//2*2;height=streams[0]['height']//2*2
+        command+=['-vf',f'scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1','-c:v','libx264','-preset','veryfast','-crf','20','-c:a','aac']
+    command+=['-movflags','+faststart',str(output_path)]
+    if progress_callback:progress_callback({'status':'log','phase':'assembling','message':f'Склеиваем {len(video_paths)} видеофрагмента.'})
+    try:return _run_ffmpeg(command,output_path)
+    finally:listing.unlink(missing_ok=True)
 
 
 def _download_mts_sources(
@@ -532,12 +509,16 @@ def _download_mts_sources(
     if video_sources:
         if progress_callback:
             progress_callback({"status": "log", "message": "Аудиодорожка не найдена, скачиваю только видео."})
-        return [_download_with_ytdlp(video_sources[0].url, directory, title, headers, progress_callback)]
+        with tempfile.TemporaryDirectory(prefix='mts_video_',dir=directory) as temp:
+            paths=[_download_with_ytdlp(source.url,Path(temp),f'video_{index}',headers,progress_callback) for index,source in enumerate(video_sources)]
+            merged=_concat_video_segments(paths,Path(temp)/'joined.mp4',progress_callback)
+            result=directory/f'{unique_stem(directory,title)}{merged.suffix}';shutil.move(merged,result)
+            return [result]
 
     if audio_sources:
         if progress_callback:
-            progress_callback({"status": "log", "message": "Видеодорожка не найдена, скачиваю только основное аудио."})
-        return [_download_with_ytdlp(audio_sources[0].url, directory, title, headers, progress_callback)]
+            progress_callback({"status": "log", "message": "Видеодорожка не найдена. Сохраняем аудиодорожки отдельно."})
+        return [_download_with_ytdlp(source.url,directory,f"{title}_{index+1}",headers,progress_callback) for index,source in enumerate(audio_sources)]
 
     paths = []
     for index, source in enumerate(sources, start=1):
@@ -560,6 +541,7 @@ def download_record(url: str, output_dir: str | Path, progress_callback: Progres
             title, sources, headers = mts_info
             if progress_callback:
                 progress_callback({"status": "log", "message": f"Найдено медиа-потоков: {len(sources)}."})
+            if progress_callback:progress_callback({"status":"log","phase":"downloading","title":title,"sources_count":len(sources),"video_tracks":sum(source.kind=="video" for source in sources),"audio_tracks":sum(source.kind=="audio" for source in sources),"message":"Дорожки записи найдены."})
             paths = _download_mts_sources(title, sources, headers, directory, progress_callback)
             return DownloadResult(file_paths=paths, title=title)
 

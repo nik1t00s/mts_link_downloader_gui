@@ -22,3 +22,13 @@ Thumbs.db
 *.pyc.*
 .pytest_cache/
 .ruff_cache/
+
+node_modules/
+.build-env/
+renderer/
+build/
+dist/
+test-results/
+playwright-report/
+/MTSLink.lnk
+*.spec
